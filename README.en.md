@@ -14,6 +14,7 @@ Dispatch work to Claude Code from your personal WeChat, then walk away: when the
 - It uses the official WeCom (WeChat Work) route: a self-built app plus the WeChat plugin. It never logs into a personal WeChat account. Whitelist only, no group chats.
 - When Claude Code finishes, it calls you through [ringringring](https://github.com/yanyan1115/ringringring) (answered in Linphone) and reports in a sentence or two. If you miss the call it sends a text summary in WeChat. At night (default 23:00 to 08:00, editable) it only texts.
 - After the call ends, WeChat shows "ᯅ 通话时长 mm:ss" (call duration), or "ᯅ 未接通" (not answered) if you did not pick up.
+- Claude can send you images, videos and files in WeChat, and markdown if you read it in the WeCom app (syntax WeCom doesn't support is translated automatically). One way only: files you send are not delivered to it (see limitations below).
 
 Everyone self-hosts. There is no hosted relay: your messages only pass through your own machine and the official WeCom API.
 
