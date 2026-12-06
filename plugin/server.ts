@@ -425,5 +425,11 @@ async function pump() {
 }
 
 await mcp.connect(new StdioServerTransport())
+// On /mcp reconnect the old process loses stdin and gets reparented, but its timers keep it alive ⇒ duplicate call bubbles and a contested inbox. Exit when orphaned.
+const parentPid = process.ppid
+const bye = () => process.exit(0)
+process.stdin.on('end', bye)
+process.stdin.on('close', bye)
+setInterval(() => { if (process.ppid !== parentPid) bye() }, 5000)
 setInterval(() => { pump().catch(() => {}) }, 1000)
 startCallWatcher()
