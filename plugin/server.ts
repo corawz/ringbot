@@ -16,8 +16,8 @@
 import { Server } from '@modelcontextprotocol/sdk/server/index.js'
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js'
 import { ListToolsRequestSchema, CallToolRequestSchema } from '@modelcontextprotocol/sdk/types.js'
-import { readFileSync, writeFileSync, appendFileSync, mkdirSync, readdirSync, renameSync, existsSync, statSync, openSync, readSync, closeSync } from 'fs'
-import { join } from 'path'
+import { readFileSync, writeFileSync, appendFileSync, mkdirSync, readdirSync, renameSync, existsSync, statSync, realpathSync, openSync, readSync, closeSync } from 'fs'
+import { join, basename, dirname } from 'path'
 import { homedir } from 'os'
 
 const ENV_FILE = process.env.WECOM_ENV ?? '/etc/wecom-agent/wecom.env'
@@ -113,6 +113,90 @@ async function downloadMedia(mediaId: string, ext: string): Promise<string | und
   } catch { return undefined }
 }
 
+// ---- Sending images/files: media/upload (temporary media) -> media_id -> message/send image/video/file ----
+const IMG_EXT = new Set(['jpg', 'jpeg', 'png'])
+const MB = 1024 * 1024
+function mediaKind(path: string, size: number): 'image' | 'video' | 'file' {
+  const ext = (path.split('.').pop() ?? '').toLowerCase()
+  if (IMG_EXT.has(ext) && size <= 10 * MB) return 'image'
+  if (ext === 'mp4' && size <= 10 * MB) return 'video'
+  return 'file'
+}
+// Never send credentials: anything under the env file's directory, .env files, private-key-looking names
+function refuseToSend(path: string): string | undefined {
+  const no = `${path} 看起来是凭证或系统文件，不发`
+  try {
+    const real = realpathSync(path)
+    const st = statSync(real)
+    const envReal = realpathSync(ENV_FILE)
+    const env = statSync(envReal)
+    const envDir = dirname(envReal)
+    const base = basename(real).toLowerCase()
+    const home = homedir()
+    if (st.dev === env.dev && st.ino === env.ino) return no // 硬链接
+    if (real.startsWith(envDir + '/') || /^\/(proc|sys|dev)\//.test(real) || real === '/etc/shadow') return no
+    if ([join(home, '.ssh'), join(home, '.gnupg'), join(home, '.aws')].some(d => real.startsWith(d + '/'))) return no
+    if (base === '.env' || base.endsWith('.env') || base.startsWith('.env.') || /^id_(rsa|ed25519|ecdsa|dsa)/.test(base) ||
+        /\.(pem|key|p12|pfx)$/.test(base) || ['.netrc', '.git-credentials', 'credentials.json', '.credentials.json'].includes(base)) return no
+    return undefined
+  } catch { return no } // 拿不准就不发
+}
+// WeCom markdown only renders headings/bold/quote/inline code/links/font colors (tested) -> translate everything else before sending
+// WeCom trims all leading whitespace (tested: ASCII, ideographic, zero-width prefix) ⇒ drop indent; nested lists use •◦‣ per level
+function indent(l: string): string {
+  return l.replace(/^ +/, m => '\u3000'.repeat(Math.ceil(m.length / 2)))
+}
+
+function wecomMd(text: string): string {
+  const out: string[] = []
+  const lines = text.split('\n')
+  let inCode = false
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i]
+    if (/^\s*```/.test(line)) { inCode = !inCode; continue }
+    if (inCode) { const t = line.replace(/`/g, '').trim(); if (t.trim()) out.push('`' + t + '`'); continue }
+    // tables: drop the |---| row, bold the header row
+    if (/^\s*\|.*\|\s*$/.test(line)) {
+      const isSep = (l: string) => /^\s*\|[\s:|-]+\|\s*$/.test(l) && l.includes('-')
+      const cells = (l: string) => l.trim().slice(1, -1).split('|').map(c => c.trim())
+      if (isSep(line)) continue
+      const header = i + 1 < lines.length && isSep(lines[i + 1])
+      const row = cells(line).join(' ｜ ')
+      out.push(header ? `**${row}**` : row)
+      continue
+    }
+    if (/^\s*(-{3,}|\*{3,}|_{3,})\s*$/.test(line)) { out.push('——————'); continue }
+    // protect inline code and link URLs from the replacements below
+    const kept: string[] = []
+    let l = indent(line).replace(/`[^`]*`|\]\([^)]*\)/g, m => `\u0002${kept.push(m) - 1}\u0003`)
+    l = l
+      .replace(/^(\u3000*)[-*+] /, (_, sp: string) => ['•', '◦', '‣'][Math.min(sp.length, 2)] + ' ')
+      .replace(/^\u3000*(\d+)\. /, '$1、')
+      .replace(/~~(.+?)~~/g, '<font color="comment">$1</font>')
+    // italics: protect **bold**, then strip single * / _ markers
+    l = l.replace(/\*\*(.+?)\*\*/g, '\u0000$1\u0001')
+      .replace(/(^|[^\w*])\*(?!\s)(.+?)(?<!\s)\*(?!\*)/g, '$1$2')
+      .replace(/(^|[^\w])_(?!\s)(.+?)(?<!\s)_(?![\w])/g, '$1$2')
+      .replace(/\u0000/g, '**').replace(/\u0001/g, '**')
+      .replace(/\u0002(\d+)\u0003/g, (_, n: string) => kept[Number(n)])
+    out.push(l.replace(/^\u3000+/, ''))
+  }
+  return out.join('\n')
+}
+
+async function uploadMedia(path: string, kind: string): Promise<string> {
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const fd = new FormData()
+    fd.append('media', new Blob([readFileSync(path)]), basename(path))
+    const r = await fetch(`${API}/media/upload?access_token=${encodeURIComponent(await accessToken(attempt > 0))}&type=${kind}`, { method: 'POST', body: fd })
+    const d: any = await r.json()
+    if ([40014, 42001].includes(d.errcode) && attempt === 0) continue
+    if (d.errcode !== 0 || !d.media_id) throw new Error(`上传失败 errcode ${d.errcode} ${String(d.errmsg ?? '').slice(0, 80)}`)
+    return d.media_id
+  }
+  throw new Error('上传失败')
+}
+
 const mcp = new Server(
   { name: 'wecom', version: '0.1.0' },
   {
@@ -120,7 +204,8 @@ const mcp = new Server(
     instructions: [
       '用户在个人微信里发的消息走这里（企业微信应用→微信插件），用户在微信上看不到这个会话。要让用户在微信里看到，必须调 wecom 的 reply 工具，把 user 原样传回去。',
       '消息以 <channel source="wecom" user="..." msg_type="..." ts="..."> 到达；有 image_path 就 Read 那张图；语音已自动转成文字放在正文里（「(语音) 转写：…」，转写难免认错字，按意思读）；原始 amr 在 voice_path。',
-      '微信里纯文本，不打 markdown；每句一条、可以多条并行发。用户在哪个入口说话就回哪个入口，别跑去别的渠道回微信的消息。',
+      '默认纯文本，不打 markdown（个人微信不渲染）；用户说在企业微信 app 里看、或明说要 md 时，reply 带 markdown=true。',
+      '每句一条、可以多条并行发。用户在哪个入口说话就回哪个入口，别跑去别的渠道回微信的消息。',
       '用户在微信里叫你打电话、或给微信派的活打电话报完工时，dial 带上 via="wechat"，挂断后微信里会冒「ᯅ 通话时长」气泡；别的入口来的电话不带。',
     ].join('\n'),
   },
@@ -129,36 +214,65 @@ const mcp = new Server(
 mcp.setRequestHandler(ListToolsRequestSchema, async () => ({
   tools: [{
     name: 'reply',
-    description: '回用户的微信消息（企业微信应用 → 用户的微信）。纯文本，长了会自动分段。',
+    description: '回用户的微信消息（企业微信应用 → 用户的微信）。纯文本，长了会自动分段。files 可带本地绝对路径：jpg/png≤10MB 发成图片，mp4≤10MB 发成视频，其余发成文件（≤20MB），先文字后文件。',
     inputSchema: {
       type: 'object',
       properties: {
         user: { type: 'string', description: '收到消息时 meta 里的 user，原样传回' },
-        text: { type: 'string' },
+        text: { type: 'string', description: '可空，只发文件时不填' },
+        files: { type: 'array', items: { type: 'string' }, description: '要发的本地文件绝对路径' },
+        markdown: { type: 'boolean', description: 'true＝按企业微信 markdown 发（只在企业微信 app 里渲染，个人微信显示「暂不支持此消息类型」）。原生能用：# 标题、**粗体**、> 引用、`行内代码`、[链接](url)、<font color="info|comment|warning">（绿／灰／橙）；插件自动翻译：列表→•／1、，~~删除线~~→灰字，代码块→逐行行内代码，表格→「a ｜ b」，--- →——；斜体去掉标记；嵌套列表按层换 •◦‣（行首缩进企业微信会吞，留不住）。默认 false' },
       },
-      required: ['user', 'text'],
+      required: ['user'],
     },
   }],
 }))
 
 mcp.setRequestHandler(CallToolRequestSchema, async req => {
   if (req.params.name !== 'reply') throw new Error(`unknown tool ${req.params.name}`)
-  const { user: who, text } = req.params.arguments as { user: string; text: string }
+  const { user: who, text = '', files = [], markdown = false } = req.params.arguments as { user: string; text?: string; files?: string[]; markdown?: boolean }
   const user = fromAlias(who)
   if (!allowedUsers().has(user)) return { isError: true, content: [{ type: 'text', text: '这个收件人没给我发过消息，不发。' }] }
+  if (!text && !files.length) return { isError: true, content: [{ type: 'text', text: 'text 和 files 至少给一个' }] }
+  // Check every file first; if any is bad, send nothing (no half-sent replies)
+  const checked: { p: string; size: number }[] = []
+  for (const p of files) {
+    let st
+    try { st = statSync(p) } catch { return { isError: true, content: [{ type: 'text', text: `${p} 不存在` }] } }
+    if (!st.isFile()) return { isError: true, content: [{ type: 'text', text: `${p} 不是普通文件` }] }
+    if (st.size > 20 * MB) return { isError: true, content: [{ type: 'text', text: `${p} 超过 20MB，企业微信发不了` }] }
+    const no = refuseToSend(p)
+    if (no) return { isError: true, content: [{ type: 'text', text: no }] }
+    checked.push({ p, size: st.size })
+  }
   const ids: string[] = []
-  const parts = splitUtf8(text)
+  const body = markdown ? wecomMd(text) : text
+  const parts = body ? splitUtf8(body) : []
   for (const [i, part] of parts.entries()) {
     // parts are sent in order, but parts sent within the same second can arrive out of order; space them out
     if (i > 0) await new Promise(r => setTimeout(r, 1200))
-    const d = await api('message/send', { touser: user, msgtype: 'text', agentid: AGENT_ID, text: { content: part } })
+    const kind = markdown ? 'markdown' : 'text'
+    const d = await api('message/send', { touser: user, msgtype: kind, agentid: AGENT_ID, [kind]: { content: part } })
     if (d?.errcode !== 0) {
       const hint = d?.errcode === 60020 ? '（企业可信 IP 没填本机出口地址）' : ''
-      return { isError: true, content: [{ type: 'text', text: `发送失败 errcode ${d?.errcode} ${String(d?.errmsg ?? '').slice(0, 80)}${hint}` }] }
+      return { isError: true, content: [{ type: 'text', text: `发送失败 errcode ${d?.errcode} ${String(d?.errmsg ?? '').slice(0, 80)}${hint}（前面已发 ${ids.length} 条）` }] }
     }
     if (d.msgid) ids.push(d.msgid)
   }
-  return { content: [{ type: 'text', text: `sent (${ids.length} part${ids.length === 1 ? '' : 's'})` }] }
+  for (const [i, { p, size }] of checked.entries()) {
+    if (parts.length || i > 0) await new Promise(r => setTimeout(r, 1200))
+    const kind = mediaKind(p, size)
+    let d
+    try {
+      const media_id = await uploadMedia(p, kind)
+      d = await api('message/send', { touser: user, msgtype: kind, agentid: AGENT_ID, [kind]: { media_id } })
+    } catch (e) {
+      return { isError: true, content: [{ type: 'text', text: `${basename(p)}：${(e as Error).message}（前面已发 ${ids.length} 条）` }] }
+    }
+    if (d?.errcode !== 0) return { isError: true, content: [{ type: 'text', text: `${basename(p)} 发送失败 errcode ${d?.errcode} ${String(d?.errmsg ?? '').slice(0, 80)}（前面已发 ${ids.length} 条）` }] }
+    if (d.msgid) ids.push(d.msgid)
+  }
+  return { content: [{ type: 'text', text: `sent (${ids.length} part${ids.length === 1 ? '' : 's'}${files.length ? `, ${files.length} file${files.length === 1 ? '' : 's'}` : ''})` }] }
 })
 
 const VOICE_EXT: Record<string, string> = { voice: 'amr', image: 'jpg', video: 'mp4' }

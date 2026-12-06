@@ -145,6 +145,8 @@ The `report-done` skill loads with the plugin. Edit its "quiet hours 23:00 to 08
 ### 8. Test
 
 1. Send "hello" to the app in WeChat. A `<channel source="wecom" ...>` message should appear in the Claude Code session; ask it to reply and check your WeChat.
+   - `reply` also takes `files` (absolute local paths): jpg/png up to 10MB go out as images, mp4 up to 10MB as video, anything else as a file (up to 20MB). Files in the credentials directory or named like .env / private keys are refused. Personal WeChat can't send files to the app, and the WeCom app can but WeCom never pushes file messages to the callback (tested), so files only go one way (Claude -> you).
+   - `reply` with `markdown: true` sends WeCom markdown (# heading, **bold**, > quote, `<font color="warning">`). It renders only in the WeCom app; personal WeChat shows "unsupported message type". Off by default. Syntax WeCom doesn't support is translated first: lists → •◦‣ / 1、, strikethrough → gray text, code blocks → one inline-code span per line, tables → "a ｜ b", --- → ——, italics lose their markers. WeCom trims leading whitespace, so indentation is lost.
 2. Send a voice message; the session should show "(语音) 转写：..." (the transcript).
 3. Dispatch a task that takes a few minutes. You should first get "收到，做完打给你" in WeChat, then a phone call when it finishes. After hanging up (or missing it), WeChat shows "ᯅ 通话时长" or "ᯅ 未接通".
 
